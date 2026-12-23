@@ -1,0 +1,76 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import gm
+import std.testing
+
+fun ConcMustHex(t: ^testing.Test, h: String) -> List[U8] {
+	match gm.HexToBytes(h) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("hex decode failed: " + e)
+			[]
+		}
+	}
+}
+
+@Test
+fun TestConcurrentCoreOps(t: ^testing.Test) {
+	let key = ConcMustHex(t, "0123456789abcdeffedcba9876543210")
+	let nonce = ConcMustHex(t, "00001234567800000000abcd")
+	let limits = CoreLimits.Default()
+	var tasks: List[Task[I64]] = []
+
+	var worker: I64 = 0
+	for worker < 4 {
+		let wid = worker
+		tasks.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 20 {
+				let msg = gm.StringToBytes("w-" + wid.ToString() + "-" + i.ToString())
+				if DigestSm3Hex(msg).Len() != 64 {
+					ok = false
+				}
+				let aad = gm.StringToBytes("aad-" + wid.ToString())
+				match SealEnvelope(.Sm4GcmSm3, key, nonce, aad, msg, limits) {
+					.Ok(env) => match WrapEnvelopeAsWsFrame(env, limits) {
+						.Ok(wsFrame) => match UnwrapEnvelopeFromWsFrame(wsFrame, limits) {
+							.Ok(env2) => match OpenEnvelope(env2, key, limits) {
+								.Ok(pt) => {
+									if !gm.ConstantTimeEqual(pt, msg) {
+										ok = false
+									}
+								}
+								.Err(_) => {
+									ok = false
+								}
+							}
+							.Err(_) => {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			if ok {
+				1
+			} else {
+				0
+			}
+		})
+		worker += 1
+	}
+
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 4)
+}

@@ -1,0 +1,152 @@
+//! Exact base-10 financial ledger backed by `lin-community/decimal`.
+//! Guarantees zero floating-point drift, deterministic `HalfEven` fee rounding,
+//! and strict balance conservation (`sum(accounts) + feePool == genesisTotal`).
+
+import decimal
+
+/// Exact decimal ledger state holding account balances and journal entries.
+pub struct DecimalLedger {
+	feeRate: decimal.Decimal
+	feeScale: I64
+	balances: Map[String, decimal.Decimal]
+	feePool: decimal.Decimal
+	genesisTotal: decimal.Decimal
+	totalVolume: decimal.Decimal
+	entries: List[LedgerEntry]
+}
+
+fun ParseNonNegativeDecimal(s: String, label: String) -> decimal.Decimal ! CoreError {
+	let v = match decimal.Decimal.Parse(s) {
+		.Ok(d) => d
+		.Err(e) => return .Err(CoreError.New(.Ledger, label + ": " + e.ToString()))
+	}
+	if v.CompareI64(decimal.Decimal.Zero()) < 0 {
+		return .Err(CoreError.New(.Ledger, label + " must not be negative"))
+	}
+	.Ok(v)
+}
+
+fun AddExact(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal ! CoreError {
+	match a.Add(b) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(CoreError.New(.Ledger, e.ToString()))
+	}
+}
+
+fun SubExact(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal ! CoreError {
+	match a.Sub(b) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(CoreError.New(.Ledger, e.ToString()))
+	}
+}
+
+/// Computes an exact fee using `HalfEven` (banker's rounding) to `scale` decimal digits.
+pub fun ComputeFeeExact(amount: decimal.Decimal, rate: decimal.Decimal, scale: I64) -> decimal.Decimal ! CoreError {
+	let raw = match amount.Mul(rate) {
+		.Ok(v) => v
+		.Err(e) => return .Err(CoreError.New(.Ledger, e.ToString()))
+	}
+	match raw.RoundWith(scale, .HalfEven) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(CoreError.New(.Ledger, e.ToString()))
+	}
+}
+
+def DecimalLedger {
+	/// Creates an empty ledger with the given decimal fee rate (e.g. `"0.0025"`) and scale (e.g. `2`).
+	pub fun New(feeRate: String, feeScale: I64) -> DecimalLedger ! CoreError {
+		let rate = try ParseNonNegativeDecimal(feeRate, "feeRate")
+		if feeScale < 0 || feeScale > 18 {
+			return .Err(CoreError.New(.InvalidInput, "feeScale must be in 0..=18"))
+		}
+		.Ok(DecimalLedger{
+			feeRate: rate
+			feeScale: feeScale
+			balances: [:]
+			feePool: decimal.Decimal.Zero()
+			genesisTotal: decimal.Decimal.Zero()
+			totalVolume: decimal.Decimal.Zero()
+			entries: []
+		})
+	}
+
+	/// Credits `amount` to `account`, increasing `genesisTotal` by the exact same amount.
+	pub fun Credit(var self, account: String, amount: String) -> Unit ! CoreError {
+		if account.Len() == 0 {
+			return .Err(CoreError.New(.InvalidInput, "account must not be empty"))
+		}
+		let amt = try ParseNonNegativeDecimal(amount, "credit amount")
+		let cur = self.balances.GetOr(account, decimal.Decimal.Zero())
+		let nextBal = try AddExact(cur, amt)
+		let nextGenesis = try AddExact(self.genesisTotal, amt)
+		self.balances.Set(account, nextBal)
+		self.genesisTotal = nextGenesis
+		.Ok(.())
+	}
+
+	/// Executes an atomic exact transfer:
+	/// sender pays `amount + fee`, receiver receives `amount`, fee pool receives `fee`.
+	pub fun Transfer(var self, id: String, fromAccount: String, toAccount: String, amount: String) -> LedgerEntry ! CoreError {
+		if id.Len() == 0 || fromAccount.Len() == 0 || toAccount.Len() == 0 {
+			return .Err(CoreError.New(.InvalidInput, "transfer id and accounts must not be empty"))
+		}
+		if fromAccount == toAccount {
+			return .Err(CoreError.New(.Ledger, "cannot transfer to the same account"))
+		}
+		let amt = try ParseNonNegativeDecimal(amount, "transfer amount")
+		if amt.IsZero() {
+			return .Err(CoreError.New(.Ledger, "transfer amount must be positive"))
+		}
+		let fee = try ComputeFeeExact(amt, self.feeRate, self.feeScale)
+		let totalDebit = try AddExact(amt, fee)
+		let fromBal = self.balances.GetOr(fromAccount, decimal.Decimal.Zero())
+		if fromBal.CompareI64(totalDebit) < 0 {
+			return .Err(CoreError.New(.Ledger, "insufficient balance in account: " + fromAccount))
+		}
+		let toBal = self.balances.GetOr(toAccount, decimal.Decimal.Zero())
+		let nextFrom = try SubExact(fromBal, totalDebit)
+		let nextTo = try AddExact(toBal, amt)
+		let nextFeePool = try AddExact(self.feePool, fee)
+		let nextVolume = try AddExact(self.totalVolume, amt)
+		self.balances.Set(fromAccount, nextFrom)
+		self.balances.Set(toAccount, nextTo)
+		self.feePool = nextFeePool
+		self.totalVolume = nextVolume
+		let entry = LedgerEntry{
+			id: id
+			fromAccount: fromAccount
+			toAccount: toAccount
+			amount: amt.ToString()
+			fee: fee.ToString()
+		}
+		self.entries.Push(entry)
+		.Ok(entry)
+	}
+
+	/// Returns the normalized exact balance string for `account`.
+	pub fun Balance(self, account: String) -> String {
+		self.balances.GetOr(account, decimal.Decimal.Zero()).Normalize().ToString()
+	}
+
+	/// Returns the number of committed transfer entries.
+	pub fun EntryCount(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Computes and verifies the exact conservation invariant (`sum(accounts) + feePool == genesisTotal`).
+	pub fun Summary(self) -> LedgerSummary ! CoreError {
+		var sum = self.feePool
+		for _, bal in self.balances {
+			sum = try AddExact(sum, bal)
+		}
+		let conserved = sum.Equals(self.genesisTotal)
+		.Ok(LedgerSummary{
+			totalEntries: self.entries.Len()
+			totalVolume: self.totalVolume.Normalize().ToString()
+			totalFees: self.feePool.Normalize().ToString()
+			totalBalances: sum.Normalize().ToString()
+			genesisTotal: self.genesisTotal.Normalize().ToString()
+			conserved: conserved
+		})
+	}
+}

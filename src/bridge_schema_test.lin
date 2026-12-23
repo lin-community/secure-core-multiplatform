@@ -1,0 +1,33 @@
+import bridge_core
+import std.testing
+
+@Test
+fun TestBridgeSchemaAndroidAndIosProfiles(t: ^testing.Test) {
+	let report = ValidateCoreBridgeSchemas()
+	let androidMsg = if report.androidErrors.Len() > 0 { report.androidErrors[0] } else { "" }
+	let iosMsg = if report.iosErrors.Len() > 0 { report.iosErrors[0] } else { "" }
+	t.Assert(report.androidValid, "Android bridge schema must validate cleanly: " + androidMsg)
+	t.Assert(report.iosValid, "iOS bridge schema must validate cleanly: " + iosMsg)
+	t.Equal(report.androidErrors.Len(), 0)
+	t.Equal(report.iosErrors.Len(), 0)
+	t.Equal(report.structCount, 2)
+	t.Equal(report.enumCount, 1)
+	t.Equal(report.funcCount, 6)
+
+	let manifest = BuildTargetManifest()
+	t.Equal(manifest.Len(), 4)
+	t.Equal(manifest[0].target, "aarch64-android")
+	t.Equal(manifest[1].target, "aarch64-ios")
+	t.Equal(manifest[2].target, "aarch64-ohos")
+	t.Equal(manifest[3].target, "wasm32-wasi")
+
+	// Negative test: String field inside @ReprC struct must trigger SEM042 (Android) and SEM043 (iOS)
+	let badSrc = "@ReprC\npub struct BadHeader {\n\tpub label: String\n}\n"
+	let badAndroid = ValidateCustomBridgeSchema("src/bad.lin", badSrc, bridge_core.BridgeProfile.Android())
+	t.Assert(badAndroid.HasErrors(), "non-FFI-safe @ReprC field must fail Android validation")
+	t.Assert(badAndroid.diagnostics[0].message.Contains("SEM042"), "Android error must carry SEM042")
+
+	let badIos = ValidateCustomBridgeSchema("src/bad.lin", badSrc, bridge_core.BridgeProfile.Ios())
+	t.Assert(badIos.HasErrors(), "non-FFI-safe @ReprC field must fail iOS validation")
+	t.Assert(badIos.diagnostics[0].message.Contains("SEM043"), "iOS error must carry SEM043")
+}

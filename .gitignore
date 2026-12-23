@@ -1,0 +1,10 @@
+.lin/
+*.exe
+*.out
+*.so
+*.a
+*.dylib
+*.wasm
+*.tmp
+dist/
+build/

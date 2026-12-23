@@ -1,0 +1,195 @@
+//! Encrypted local persistent KV vault backed by `lin-community/kv` and `gm` SM4-GCM.
+//! Each record is stored as `[nonce:12][sm4_gcm_ciphertext_with_tag]` with
+//! record-scoped AAD (`"SCMP-KV-V1:" + keyId + ":" + key`) so ciphertext cannot
+//! be transplanted across keys or vaults.
+//!
+//! Requires `BuildTarget.HAS_FS && BuildTarget.HAS_THREADS` (because `kv@0.1.0` uses
+//! `Channel[Bool]` serialization internally).
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import gm
+import kv
+import std.rand
+
+const VAULT_KDF_INFO: String = "SCMP-VAULT-SM4-V1"
+const VAULT_AAD_PREFIX: String = "SCMP-KV-V1:"
+
+/// SM4-GCM encrypted wrapper over `lin-community/kv`.
+pub struct EncryptedVault {
+	store: kv.Kv
+	encKey: List[U8]
+	keyId: String
+	limits: CoreLimits
+}
+
+fun BuildVaultAad(keyId: String, key: String) -> List[U8] {
+	gm.StringToBytes(VAULT_AAD_PREFIX + keyId + ":" + key)
+}
+
+fun PackVaultRecord(nonce: List[U8], ctWithTag: List[U8]) -> List[U8] {
+	var out: List[U8] = List[U8].WithCapacity(nonce.Len() + ctWithTag.Len())
+	for b in nonce {
+		out.Push(b)
+	}
+	for b in ctWithTag {
+		out.Push(b)
+	}
+	out
+}
+
+def EncryptedVault {
+	/// Opens or creates an encrypted vault at `path`, deriving a 16-byte SM4-GCM
+	/// subkey from `masterKey` and `keyId` via HKDF-SM3.
+	pub fun Open(path: String, masterKey: List[U8], keyId: String, limits: CoreLimits) -> EncryptedVault ! CoreError {
+		try limits.Validate()
+		if masterKey.Len() < 16 {
+			return .Err(CoreError.New(.InvalidInput, "vault masterKey must be at least 16 bytes"))
+		}
+		if keyId.Len() == 0 {
+			return .Err(CoreError.New(.InvalidInput, "vault keyId must not be empty"))
+		}
+		let encKey = try DeriveKeySm3(masterKey, gm.StringToBytes(keyId), gm.StringToBytes(VAULT_KDF_INFO), SM4_KEY_LEN)
+		let opts = kv.KvOptions.New(limits.maxKeyBytes, limits.maxValueBytes + SM4_GCM_NONCE_LEN + SM4_GCM_TAG_LEN)
+		let store = match kv.OpenWith(path, opts) {
+			.Ok(s) => s
+			.Err(e) => return .Err(CoreError.New(.Vault, e.ToString()))
+		}
+		.Ok(EncryptedVault{
+			store: store
+			encKey: encKey
+			keyId: keyId
+			limits: limits
+		})
+	}
+
+	/// Encrypts `value` with a fresh OS CSPRNG 12-byte nonce and stores it under `key`.
+	pub fun Put(self, key: String, value: Slice[U8]) -> Unit ! CoreError {
+		let nonce = match rand.RandomBytes(SM4_GCM_NONCE_LEN) {
+			.Ok(n) => n
+			.Err(e) => return .Err(CoreError.New(.Crypto, "csprng failed: " + e.ToString()))
+		}
+		self.PutWithNonce(key, value, nonce)
+	}
+
+	/// Encrypts `value` using an explicit 12-byte nonce (strictly for deterministic KAT tests).
+	pub fun PutWithNonce(self, key: String, value: Slice[U8], nonce: List[U8]) -> Unit ! CoreError {
+		if key.Len() == 0 || key.Len() > self.limits.maxKeyBytes {
+			return .Err(CoreError.New(.InvalidInput, "vault key length out of bounds"))
+		}
+		if value.Len() > self.limits.maxValueBytes {
+			return .Err(CoreError.New(.LimitExceeded, "vault value exceeds maxValueBytes"))
+		}
+		let aad = BuildVaultAad(self.keyId, key)
+		let ct = try SealSm4Gcm(self.encKey, nonce, SliceToBytes(value), aad)
+		let packed = PackVaultRecord(nonce, ct)
+		match self.store.Put(key, packed.AsSlice()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(CoreError.New(.Vault, e.ToString()))
+		}
+	}
+
+	/// Encrypts and stores a UTF-8 string value under `key`.
+	pub fun PutString(self, key: String, value: String) -> Unit ! CoreError {
+		self.Put(key, value.Bytes())
+	}
+
+	/// Reads, authenticates, and decrypts the value stored under `key`.
+	pub fun Get(self, key: String) -> ?List[U8] ! CoreError {
+		let opt = match self.store.Get(key) {
+			.Ok(v) => v
+			.Err(e) => return .Err(CoreError.New(.Vault, e.ToString()))
+		}
+		let packed = match opt {
+			.Some(p) => p
+			.None => return .Ok(.None)
+		}
+		if packed.Len() < SM4_GCM_NONCE_LEN + SM4_GCM_TAG_LEN {
+			return .Err(CoreError.New(.AuthFailed, "vault record truncated"))
+		}
+		let ps = packed.AsSlice()
+		let nonce = CopySubRange(ps, 0, SM4_GCM_NONCE_LEN)
+		let ct = CopySubRange(ps, SM4_GCM_NONCE_LEN, packed.Len())
+		let aad = BuildVaultAad(self.keyId, key)
+		let pt = try OpenSm4Gcm(self.encKey, nonce, ct, aad)
+		.Ok(.Some(pt))
+	}
+
+	/// Reads, authenticates, and decrypts a UTF-8 string value under `key`.
+	pub fun GetString(self, key: String) -> ?String ! CoreError {
+		match try self.Get(key) {
+			.Some(bytes) => .Ok(.Some(gm.BytesToString(bytes)))
+			.None => .Ok(.None)
+		}
+	}
+
+	/// Returns `true` if a record exists under `key`.
+	pub fun Has(self, key: String) -> Bool ! CoreError {
+		match self.store.Has(key) {
+			.Ok(b) => .Ok(b)
+			.Err(e) => .Err(CoreError.New(.Vault, e.ToString()))
+		}
+	}
+
+	/// Deletes `key` from the backing KV log (appends tombstone).
+	pub fun Delete(var self, key: String) -> Unit ! CoreError {
+		match self.store.Delete(key) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(CoreError.New(.Vault, e.ToString()))
+		}
+	}
+
+	/// Returns the number of live encrypted entries.
+	pub fun Count(self) -> I64 ! CoreError {
+		match self.store.Count() {
+			.Ok(n) => .Ok(n)
+			.Err(e) => .Err(CoreError.New(.Vault, e.ToString()))
+		}
+	}
+
+	/// Returns a snapshot of live keys.
+	pub fun Keys(self) -> List[String] ! CoreError {
+		match self.store.Keys() {
+			.Ok(ks) => .Ok(ks)
+			.Err(e) => .Err(CoreError.New(.Vault, e.ToString()))
+		}
+	}
+
+	/// Compacts the underlying append-only log, dropping overwritten records and tombstones.
+	pub fun Compact(var self) -> Unit ! CoreError {
+		match self.store.Compact() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(CoreError.New(.Vault, e.ToString()))
+		}
+	}
+
+	/// Flushes/syncs the underlying KV file handle.
+	pub fun Sync(self) -> Unit ! CoreError {
+		match self.store.Sync() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(CoreError.New(.Vault, e.ToString()))
+		}
+	}
+
+	/// Closes the underlying KV store handle (idempotent).
+	pub fun Close(var self) {
+		self.store.Close()
+	}
+
+	/// Copies the raw encrypted bytes stored under `key` into another key slot.
+	/// Strictly intended for negative AAD key-binding tests.
+	pub fun CopyRawRecordForTest(var self, srcKey: String, dstKey: String) -> Unit ! CoreError {
+		let opt = match self.store.Get(srcKey) {
+			.Ok(v) => v
+			.Err(e) => return .Err(CoreError.New(.Vault, e.ToString()))
+		}
+		let raw = match opt {
+			.Some(p) => p
+			.None => return .Err(CoreError.New(.Vault, "source key missing"))
+		}
+		match self.store.Put(dstKey, raw.AsSlice()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(CoreError.New(.Vault, e.ToString()))
+		}
+	}
+}

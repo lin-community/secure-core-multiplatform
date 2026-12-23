@@ -1,0 +1,452 @@
+//! Pure-Lin unified security core combining:
+//! - `gm`: SM3 / HMAC-SM3 / HKDF-SM3, SM4-GCM (RFC 8998), SM2 sign/verify/encrypt/decrypt
+//! - `pqc`: ML-KEM-768 (FIPS 203), ML-DSA-65 (FIPS 204), hybrid key derivation
+//! - `ws`: RFC 6455 binary frame framing for secure envelopes
+//!
+//! Zero FFI, zero `unsafe`, zero `pub fun Main()` in library `src/`.
+
+import gm
+import pqc
+import std.rand
+import ws
+
+const HYBRID_KEY_DOMAIN: String = "SCMP-HYBRID-V1"
+
+/// Copies a `Slice[U8]` into a fresh owned `List[U8]`.
+pub fun SliceToBytes(data: Slice[U8]) -> List[U8] {
+	let n = data.Len()
+	var out: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(data[i])
+		i += 1
+	}
+	out
+}
+
+/// Appends an unsigned 16-bit big-endian integer to `dst`.
+fun AppendU16BE(dst: List[U8], v: I64) {
+	dst.Push((v >> 8 & 0xFF) as U8)
+	dst.Push((v & 0xFF) as U8)
+}
+
+/// Appends an unsigned 32-bit big-endian integer to `dst`.
+fun AppendU32BE(dst: List[U8], v: I64) {
+	dst.Push((v >> 24 & 0xFF) as U8)
+	dst.Push((v >> 16 & 0xFF) as U8)
+	dst.Push((v >> 8 & 0xFF) as U8)
+	dst.Push((v & 0xFF) as U8)
+}
+
+/// Reads an unsigned 16-bit big-endian integer from `data` at `off`.
+fun ReadU16BE(data: Slice[U8], off: I64) -> I64 {
+	data[off] as I64 << 8 | data[off + 1] as I64
+}
+
+/// Reads an unsigned 32-bit big-endian integer from `data` at `off`.
+fun ReadU32BE(data: Slice[U8], off: I64) -> I64 {
+	data[off] as I64 << 24 | data[off + 1] as I64 << 16 | data[off + 2] as I64 << 8 | data[off + 3] as I64
+}
+
+/// Copies a sub-range `[start, end)` from `data` into a fresh `List[U8]`.
+fun CopySubRange(data: Slice[U8], start: I64, end: I64) -> List[U8] {
+	let n = end - start
+	var out: List[U8] = List[U8].WithCapacity(n)
+	var i = start
+	for i < end {
+		out.Push(data[i])
+		i += 1
+	}
+	out
+}
+
+/// Computes lowercase hex SM3 digest (GM/T 0004-2012).
+pub fun DigestSm3Hex(data: List[U8]) -> String {
+	gm.Sm3Hex(data)
+}
+
+/// Computes HMAC-SM3 tag (32 bytes).
+pub fun HmacSm3Tag(key: List[U8], msg: List[U8]) -> List[U8] {
+	gm.HmacSm3(key, msg)
+}
+
+/// Verifies an HMAC-SM3 tag in constant time.
+pub fun VerifyHmacSm3Tag(key: List[U8], msg: List[U8], expectedTag: List[U8]) -> Bool {
+	gm.VerifyHmacSm3(key, msg, expectedTag)
+}
+
+/// Derives `length` bytes using HKDF-SM3 (RFC 5869 + GM/T 0004-2012).
+pub fun DeriveKeySm3(ikm: List[U8], salt: List[U8], info: List[U8], length: I64) -> List[U8] ! CoreError {
+	if length <= 0 || length > 255 * 32 {
+		return .Err(CoreError.New(.InvalidInput, "invalid HKDF-SM3 output length"))
+	}
+	match gm.HkdfSm3(ikm, salt, info, length) {
+		.Ok(k) => .Ok(k)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Encrypts and authenticates plaintext using SM4-GCM (RFC 8998, 16-byte key, 12-byte nonce, 16-byte tag).
+pub fun SealSm4Gcm(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> List[U8] ! CoreError {
+	if key.Len() != SM4_KEY_LEN {
+		return .Err(CoreError.New(.InvalidInput, "SM4-GCM key must be 16 bytes"))
+	}
+	if nonce.Len() != SM4_GCM_NONCE_LEN {
+		return .Err(CoreError.New(.InvalidInput, "SM4-GCM nonce must be 12 bytes"))
+	}
+	match gm.Sm4GcmSeal(key, nonce, plaintext, aad) {
+		.Ok(ct) => .Ok(ct)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Encrypts plaintext using SM4-GCM with a fresh OS CSPRNG 12-byte nonce.
+pub fun SealSm4GcmRandom(key: List[U8], plaintext: List[U8], aad: List[U8]) -> SealedPayload ! CoreError {
+	let nonce = match rand.RandomBytes(SM4_GCM_NONCE_LEN) {
+		.Ok(n) => n
+		.Err(e) => return .Err(CoreError.New(.Crypto, "csprng failed: " + e.ToString()))
+	}
+	let ct = try SealSm4Gcm(key, nonce, plaintext, aad)
+	.Ok(SealedPayload{ nonce: nonce; ciphertextWithTag: ct })
+}
+
+/// Decrypts and authenticates SM4-GCM ciphertext+tag (constant-time tag check in `gm`).
+pub fun OpenSm4Gcm(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> List[U8] ! CoreError {
+	if key.Len() != SM4_KEY_LEN {
+		return .Err(CoreError.New(.InvalidInput, "SM4-GCM key must be 16 bytes"))
+	}
+	if nonce.Len() != SM4_GCM_NONCE_LEN {
+		return .Err(CoreError.New(.InvalidInput, "SM4-GCM nonce must be 12 bytes"))
+	}
+	if ciphertextWithTag.Len() < SM4_GCM_TAG_LEN {
+		return .Err(CoreError.New(.AuthFailed, "ciphertext shorter than 16-byte authentication tag"))
+	}
+	match gm.Sm4GcmOpen(key, nonce, ciphertextWithTag, aad) {
+		.Ok(pt) => .Ok(pt)
+		.Err(e) => .Err(CoreError.New(.AuthFailed, e))
+	}
+}
+
+/// Generates a new SM2 private key using OS CSPRNG (`std.rand`).
+pub fun Sm2GenerateKeyPair() -> gm.Sm2PrivateKey ! CoreError {
+	match gm.Sm2PrivateKey.GenerateKey() {
+		.Ok(kp) => .Ok(kp)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Signs `msg` with SM2 and returns strict ASN.1 DER signature bytes.
+pub fun Sm2SignDer(privKey: gm.Sm2PrivateKey, userId: List[U8], msg: List[U8]) -> List[U8] ! CoreError {
+	match privKey.Sign(userId, msg) {
+		.Ok(sig) => .Ok(sig.ToDerBytes())
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Deterministic SM2 signing helper strictly for Known-Answer Testing (KAT).
+pub fun Sm2SignDerWithK(privKey: gm.Sm2PrivateKey, userId: List[U8], msg: List[U8], kBytes: List[U8]) -> List[U8] ! CoreError {
+	match privKey.SignWithK(userId, msg, kBytes) {
+		.Ok(sig) => .Ok(sig.ToDerBytes())
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Verifies a strict ASN.1 DER SM2 signature.
+pub fun Sm2VerifyDer(pubKey: gm.Sm2PublicKey, userId: List[U8], msg: List[U8], derSig: List[U8]) -> Bool ! CoreError {
+	let sig = match gm.Sm2Signature.FromDerBytes(derSig) {
+		.Ok(s) => s
+		.Err(e) => return .Err(CoreError.New(.Crypto, "invalid SM2 DER signature: " + e))
+	}
+	.Ok(pubKey.Verify(userId, msg, sig))
+}
+
+/// Encrypts plaintext using SM2 (`C1C3C2` order).
+pub fun Sm2EncryptC1C3C2(pubKey: gm.Sm2PublicKey, plaintext: List[U8]) -> List[U8] ! CoreError {
+	match pubKey.Encrypt(plaintext, .C1C3C2) {
+		.Ok(ct) => .Ok(ct)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Deterministic SM2 encryption helper strictly for Known-Answer Testing (KAT).
+pub fun Sm2EncryptC1C3C2WithK(pubKey: gm.Sm2PublicKey, plaintext: List[U8], kBytes: List[U8]) -> List[U8] ! CoreError {
+	match pubKey.EncryptWithK(plaintext, kBytes, .C1C3C2) {
+		.Ok(ct) => .Ok(ct)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Decrypts SM2 ciphertext (`C1C3C2` order).
+pub fun Sm2DecryptC1C3C2(privKey: gm.Sm2PrivateKey, ciphertext: List[U8]) -> List[U8] ! CoreError {
+	match privKey.Decrypt(ciphertext, .C1C3C2) {
+		.Ok(pt) => .Ok(pt)
+		.Err(e) => .Err(CoreError.New(.AuthFailed, e))
+	}
+}
+
+/// Generates an ML-KEM-768 key pair (FIPS 203, Category 3).
+pub fun MlKem768KeyGen() -> pqc.MlKemKeyPair ! CoreError {
+	match pqc.MlKemKeyGen(pqc.MlKemParams.MlKem768()) {
+		.Ok(kp) => .Ok(kp)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Deterministic ML-KEM-768 key generation strictly for KAT vectors.
+pub fun MlKem768KeyGenInternal(d: List[U8], z: List[U8]) -> pqc.MlKemKeyPair ! CoreError {
+	match pqc.MlKemKeyGenInternal(pqc.MlKemParams.MlKem768(), d, z) {
+		.Ok(kp) => .Ok(kp)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Encapsulates a 32-byte shared secret under an ML-KEM-768 encapsulation key.
+pub fun MlKem768Encaps(ek: List[U8]) -> pqc.MlKemEncapsResult ! CoreError {
+	match pqc.MlKemEncaps(pqc.MlKemParams.MlKem768(), ek) {
+		.Ok(r) => .Ok(r)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Deterministic ML-KEM-768 encapsulation strictly for KAT vectors.
+pub fun MlKem768EncapsInternal(ek: List[U8], m: List[U8]) -> pqc.MlKemEncapsResult ! CoreError {
+	match pqc.MlKemEncapsInternal(pqc.MlKemParams.MlKem768(), ek, m) {
+		.Ok(r) => .Ok(r)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Decapsulates an ML-KEM-768 ciphertext (implicit rejection on tampering).
+pub fun MlKem768Decaps(dk: List[U8], ct: List[U8]) -> List[U8] ! CoreError {
+	match pqc.MlKemDecaps(pqc.MlKemParams.MlKem768(), dk, ct) {
+		.Ok(ss) => .Ok(ss)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Generates an ML-DSA-65 key pair (FIPS 204, Category 3).
+pub fun MlDsa65KeyGen() -> pqc.MlDsaKeyPair ! CoreError {
+	match pqc.MlDsaKeyGen(pqc.MlDsaParams.MlDsa65()) {
+		.Ok(kp) => .Ok(kp)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Deterministic ML-DSA-65 key generation strictly for KAT vectors.
+pub fun MlDsa65KeyGenInternal(xi: List[U8]) -> pqc.MlDsaKeyPair ! CoreError {
+	match pqc.MlDsaKeyGenInternal(pqc.MlDsaParams.MlDsa65(), xi) {
+		.Ok(kp) => .Ok(kp)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Signs `msg` with ML-DSA-65 (hedged, domain-separated context `ctx`).
+pub fun MlDsa65Sign(sk: List[U8], msg: List[U8], ctx: List[U8]) -> List[U8] ! CoreError {
+	match pqc.MlDsaSign(pqc.MlDsaParams.MlDsa65(), sk, msg, ctx) {
+		.Ok(sig) => .Ok(sig)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Deterministic ML-DSA-65 signing strictly for KAT vectors.
+pub fun MlDsa65SignDeterministic(sk: List[U8], msg: List[U8], ctx: List[U8]) -> List[U8] ! CoreError {
+	match pqc.MlDsaSignDeterministic(pqc.MlDsaParams.MlDsa65(), sk, msg, ctx) {
+		.Ok(sig) => .Ok(sig)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Verifies an ML-DSA-65 signature with domain-separated context `ctx`.
+pub fun MlDsa65Verify(pk: List[U8], msg: List[U8], sig: List[U8], ctx: List[U8]) -> Bool ! CoreError {
+	match pqc.MlDsaVerify(pqc.MlDsaParams.MlDsa65(), pk, msg, sig, ctx) {
+		.Ok(ok) => .Ok(ok)
+		.Err(e) => .Err(CoreError.New(.Crypto, e))
+	}
+}
+
+/// Combines a classical shared secret with an ML-KEM-768 shared secret (32 bytes)
+/// using domain-separated HKDF-SM3 to produce a 16-byte SM4-GCM session key.
+pub fun DeriveHybridSessionKey(classicalSecret: List[U8], mlKemSharedSecret: List[U8], salt: List[U8], info: List[U8]) -> List[U8] ! CoreError {
+	if classicalSecret.Len() < 16 {
+		return .Err(CoreError.New(.InvalidInput, "classical secret must be at least 16 bytes"))
+	}
+	if mlKemSharedSecret.Len() != 32 {
+		return .Err(CoreError.New(.InvalidInput, "ML-KEM-768 shared secret must be 32 bytes"))
+	}
+	let domain = gm.StringToBytes(HYBRID_KEY_DOMAIN)
+	var ikm: List[U8] = List[U8].WithCapacity(domain.Len() + classicalSecret.Len() + mlKemSharedSecret.Len())
+	for b in domain {
+		ikm.Push(b)
+	}
+	for b in classicalSecret {
+		ikm.Push(b)
+	}
+	for b in mlKemSharedSecret {
+		ikm.Push(b)
+	}
+	DeriveKeySm3(ikm, salt, info, SM4_KEY_LEN)
+}
+
+/// Seals plaintext into a `SecureEnvelope` authenticated with `aad` and `nonce`.
+pub fun SealEnvelope(suite: SecuritySuite, key: List[U8], nonce: List[U8], aad: List[U8], plaintext: List[U8], limits: CoreLimits) -> SecureEnvelope ! CoreError {
+	try limits.Validate()
+	if aad.Len() > limits.maxAadBytes {
+		return .Err(CoreError.New(.LimitExceeded, "envelope AAD exceeds maxAadBytes"))
+	}
+	if plaintext.Len() > limits.maxPayloadBytes {
+		return .Err(CoreError.New(.LimitExceeded, "envelope plaintext exceeds maxPayloadBytes"))
+	}
+	let ct = try SealSm4Gcm(key, nonce, plaintext, aad)
+	.Ok(SecureEnvelope{
+		version: ENVELOPE_VERSION
+		suite: suite
+		flags: 0 as U8
+		nonce: nonce
+		aad: aad
+		ciphertextWithTag: ct
+	})
+}
+
+/// Verifies and decrypts a `SecureEnvelope` using `key`.
+pub fun OpenEnvelope(env: SecureEnvelope, key: List[U8], limits: CoreLimits) -> List[U8] ! CoreError {
+	try limits.Validate()
+	if env.version != ENVELOPE_VERSION {
+		return .Err(CoreError.New(.Protocol, "unsupported envelope version"))
+	}
+	if env.aad.Len() > limits.maxAadBytes {
+		return .Err(CoreError.New(.LimitExceeded, "envelope AAD exceeds maxAadBytes"))
+	}
+	if env.ciphertextWithTag.Len() > limits.maxPayloadBytes + SM4_GCM_TAG_LEN {
+		return .Err(CoreError.New(.LimitExceeded, "envelope ciphertext exceeds maxPayloadBytes"))
+	}
+	OpenSm4Gcm(key, env.nonce, env.ciphertextWithTag, env.aad)
+}
+
+/// Encodes a `SecureEnvelope` into its deterministic canonical wire bytes:
+/// `[magic:4="SCMP"][version:1][suite:1][flags:1][nonceLen:1][aadLen:2][ctLen:4][nonce][aad][ct]`.
+pub fun EncodeEnvelope(env: SecureEnvelope, limits: CoreLimits) -> List[U8] ! CoreError {
+	try limits.Validate()
+	if env.nonce.Len() != SM4_GCM_NONCE_LEN {
+		return .Err(CoreError.New(.InvalidInput, "envelope nonce must be 12 bytes"))
+	}
+	if env.aad.Len() > limits.maxAadBytes || env.aad.Len() > 65535 {
+		return .Err(CoreError.New(.LimitExceeded, "envelope AAD exceeds limit"))
+	}
+	if env.ciphertextWithTag.Len() < SM4_GCM_TAG_LEN {
+		return .Err(CoreError.New(.InvalidInput, "envelope ciphertext shorter than tag"))
+	}
+	if env.ciphertextWithTag.Len() > limits.maxPayloadBytes + SM4_GCM_TAG_LEN {
+		return .Err(CoreError.New(.LimitExceeded, "envelope ciphertext exceeds maxPayloadBytes"))
+	}
+	let totalLen = ENVELOPE_FIXED_HEADER_LEN + env.nonce.Len() + env.aad.Len() + env.ciphertextWithTag.Len()
+	if totalLen > limits.maxFrameBytes {
+		return .Err(CoreError.New(.LimitExceeded, "encoded envelope exceeds maxFrameBytes"))
+	}
+	var out: List[U8] = List[U8].WithCapacity(totalLen)
+	out.Push(ENVELOPE_MAGIC_0)
+	out.Push(ENVELOPE_MAGIC_1)
+	out.Push(ENVELOPE_MAGIC_2)
+	out.Push(ENVELOPE_MAGIC_3)
+	out.Push(env.version)
+	out.Push(env.suite.ToByte())
+	out.Push(env.flags)
+	out.Push(env.nonce.Len() as U8)
+	AppendU16BE(out, env.aad.Len())
+	AppendU32BE(out, env.ciphertextWithTag.Len())
+	for b in env.nonce {
+		out.Push(b)
+	}
+	for b in env.aad {
+		out.Push(b)
+	}
+	for b in env.ciphertextWithTag {
+		out.Push(b)
+	}
+	.Ok(out)
+}
+
+/// Strictly decodes a `SecureEnvelope` from wire bytes, enforcing limits before
+/// allocating payload buffers and rejecting trailing bytes.
+pub fun DecodeEnvelope(raw: Slice[U8], limits: CoreLimits) -> SecureEnvelope ! CoreError {
+	try limits.Validate()
+	let total = raw.Len()
+	if total < ENVELOPE_FIXED_HEADER_LEN {
+		return .Err(CoreError.New(.Protocol, "envelope truncated before header"))
+	}
+	if total > limits.maxFrameBytes {
+		return .Err(CoreError.New(.LimitExceeded, "envelope exceeds maxFrameBytes"))
+	}
+	if raw[0] != ENVELOPE_MAGIC_0 || raw[1] != ENVELOPE_MAGIC_1 || raw[2] != ENVELOPE_MAGIC_2 || raw[3] != ENVELOPE_MAGIC_3 {
+		return .Err(CoreError.New(.Protocol, "invalid envelope magic"))
+	}
+	let ver = raw[4]
+	if ver != ENVELOPE_VERSION {
+		return .Err(CoreError.New(.Protocol, "unsupported envelope version: " + (ver as I64).ToString()))
+	}
+	let suite = try SecuritySuite.FromByte(raw[5])
+	let flags = raw[6]
+	let nonceLen = raw[7] as I64
+	if nonceLen != SM4_GCM_NONCE_LEN {
+		return .Err(CoreError.New(.Protocol, "invalid envelope nonce length"))
+	}
+	let aadLen = ReadU16BE(raw, 8)
+	let ctLen = ReadU32BE(raw, 10)
+	if aadLen > limits.maxAadBytes {
+		return .Err(CoreError.New(.LimitExceeded, "envelope AAD exceeds maxAadBytes"))
+	}
+	if ctLen < SM4_GCM_TAG_LEN {
+		return .Err(CoreError.New(.Protocol, "envelope ciphertext shorter than tag"))
+	}
+	if ctLen > limits.maxPayloadBytes + SM4_GCM_TAG_LEN {
+		return .Err(CoreError.New(.LimitExceeded, "envelope ciphertext exceeds maxPayloadBytes"))
+	}
+	let expectedTotal = ENVELOPE_FIXED_HEADER_LEN + nonceLen + aadLen + ctLen
+	if total < expectedTotal {
+		return .Err(CoreError.New(.Protocol, "envelope truncated inside body"))
+	}
+	if total > expectedTotal {
+		return .Err(CoreError.New(.Protocol, "envelope contains trailing bytes"))
+	}
+	let nonceStart = ENVELOPE_FIXED_HEADER_LEN
+	let aadStart = nonceStart + nonceLen
+	let ctStart = aadStart + aadLen
+	.Ok(SecureEnvelope{
+		version: ver
+		suite: suite
+		flags: flags
+		nonce: CopySubRange(raw, nonceStart, aadStart)
+		aad: CopySubRange(raw, aadStart, ctStart)
+		ciphertextWithTag: CopySubRange(raw, ctStart, total)
+	})
+}
+
+/// Encodes a `SecureEnvelope` and wraps it into an unmasked RFC 6455 WebSocket `Binary` frame.
+pub fun WrapEnvelopeAsWsFrame(env: SecureEnvelope, limits: CoreLimits) -> List[U8] ! CoreError {
+	let payload = try EncodeEnvelope(env, limits)
+	var frameBytes: List[U8] = List[U8].WithCapacity(payload.Len() + 10)
+	match ws.EncodeServerFrameInto(frameBytes, .Binary, payload.AsSlice()) {
+		.Ok(_) => .Ok(frameBytes)
+		.Err(e) => .Err(CoreError.New(.Protocol, "ws frame encode failed: " + e))
+	}
+}
+
+/// Decodes a single unmasked RFC 6455 WebSocket `Binary` frame and strictly parses the contained `SecureEnvelope`.
+pub fun UnwrapEnvelopeFromWsFrame(wsBytes: List[U8], limits: CoreLimits) -> SecureEnvelope ! CoreError {
+	try limits.Validate()
+	let decoded = match ws.DecodeFrame(wsBytes, false, limits.maxFrameBytes) {
+		.Ok(opt) => match opt {
+			.Some(pair) => pair
+			.None => return .Err(CoreError.New(.Protocol, "incomplete WebSocket frame"))
+		}
+		.Err(e) => return .Err(CoreError.New(.Protocol, "ws frame decode failed: " + e))
+	}
+	let frame = decoded.0
+	let consumed = decoded.1
+	if consumed != wsBytes.Len() {
+		return .Err(CoreError.New(.Protocol, "trailing bytes after WebSocket frame"))
+	}
+	if !frame.fin || frame.opcode != .Binary {
+		return .Err(CoreError.New(.Protocol, "expected final WebSocket binary frame"))
+	}
+	DecodeEnvelope(frame.payload.AsSlice(), limits)
+}

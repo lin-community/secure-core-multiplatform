@@ -1,0 +1,71 @@
+//! Canonical multiplatform C ABI bridge schema & 4-target manifest validated via
+//! `lin-community/bridge-core` (aliased as `bridge_core`).
+
+import bridge_core
+
+/// Canonical Lin ABI descriptor for the unified security core shared across
+/// Android (JNI/Kotlin), iOS (C ABI/Swift), and HarmonyOS (NAPI/ArkTS).
+pub const CORE_BRIDGE_SCHEMA_SRC: String = "@ReprC\npub enum(I32) ScmpSuiteId {\n\tSm4GcmSm3\n\tHybridMlKem768Sm4Gcm\n}\n\n@ReprC\npub struct ScmpEnvelopeHeader {\n\tpub version: U8\n\tpub suiteId: ScmpSuiteId\n\tpub flags: U8\n\tpub nonceLen: U8\n\tpub aadLen: U16\n\tpub cipherLen: U32\n}\n\n@Serialize\npub struct ScmpLedgerSummary {\n\tpub totalEntries: I64\n\tpub totalVolume: String\n\tpub totalFees: String\n\tpub conserved: Bool\n}\n\n@Export(symbol: \"scmp_sm3_digest_len\")\npub fun Sm3DigestLen() -> I32\n\n@Export(symbol: \"scmp_validate_header\")\npub fun ValidateHeader(hdr: ScmpEnvelopeHeader) -> Bool\n\n@Export(symbol: \"scmp_seal_sm4_gcm\")\npub fun SealSm4GcmAbi(keyPtr: *U8, noncePtr: *U8, inLen: USize) -> I32\n\n@Export(symbol: \"scmp_open_sm4_gcm\")\npub fun OpenSm4GcmAbi(keyPtr: *U8, noncePtr: *U8, ctLen: USize) -> I32\n\n@Export(symbol: \"scmp_vault_put\")\npub fun VaultPutAbi(keyPtr: *U8, valPtr: *U8, valLen: USize) -> I32\n\n@Export(symbol: \"scmp_ledger_apply\")\npub fun LedgerApplyAbi(amountCents: I64, feeRateBps: I32) -> I64\n"
+
+/// Returns the 4-target deployment manifest for this single pure-Lin security core.
+pub fun BuildTargetManifest() -> List[TargetSpec] {
+	[TargetSpec{
+		target: "aarch64-android"
+		format: "ELF64"
+		artifactExt: ".so"
+		bridgeProfile: "Android (JNI / Kotlin, 16KB page aligned)"
+		description: "Android NDK shared library via android-bridge + bridge-core"
+	}, TargetSpec{
+		target: "aarch64-ios"
+		format: "Mach-O 64"
+		artifactExt: ".a"
+		bridgeProfile: "iOS (C ABI / Swift)"
+		description: "iOS static library via ios-bridge + bridge-core (requires Xcode iphoneos SDK)"
+	}, TargetSpec{
+		target: "aarch64-ohos"
+		format: "ELF64"
+		artifactExt: ".so"
+		bridgeProfile: "HarmonyOS (NAPI / ArkTS)"
+		description: "OpenHarmony shared library via ohos-bridge + bridge-core (requires OHOS SDK)"
+	}, TargetSpec{
+		target: "wasm32-wasi"
+		format: "WASM32"
+		artifactExt: ".wasm"
+		bridgeProfile: "WASI Preview 1 (Web / Edge / CLI)"
+		description: "WebAssembly WASI module built directly with no external SDK"
+	}]
+}
+
+/// Validates arbitrary bridge schema source text using the supplied `bridge_core` profile.
+pub fun ValidateCustomBridgeSchema(fileName: String, src: String, profile: bridge_core.BridgeProfile) -> bridge_core.BridgeModel {
+	bridge_core.ExtractBridgeModelFromSource(fileName, src, profile, bridge_core.BridgeLimits.Default())
+}
+
+/// Runs `bridge_core` extraction and FFI-safety validation for both Android and iOS profiles.
+pub fun ValidateCoreBridgeSchemas() -> BridgeAuditReport {
+	let androidModel = ValidateCustomBridgeSchema("src/core_abi.lin", CORE_BRIDGE_SCHEMA_SRC, bridge_core.BridgeProfile.Android())
+	let iosModel = ValidateCustomBridgeSchema("src/core_abi.lin", CORE_BRIDGE_SCHEMA_SRC, bridge_core.BridgeProfile.Ios())
+
+	let androidErrs: List[String] = []
+	for d in androidModel.diagnostics {
+		if d.severity == .Error {
+			androidErrs.Push(d.message)
+		}
+	}
+	let iosErrs: List[String] = []
+	for d in iosModel.diagnostics {
+		if d.severity == .Error {
+			iosErrs.Push(d.message)
+		}
+	}
+
+	BridgeAuditReport{
+		androidValid: !androidModel.HasErrors()
+		iosValid: !iosModel.HasErrors()
+		androidErrors: androidErrs
+		iosErrors: iosErrs
+		structCount: androidModel.structs.Len()
+		enumCount: androidModel.enums.Len()
+		funcCount: androidModel.functions.Len()
+	}
+}

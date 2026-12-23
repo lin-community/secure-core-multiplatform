@@ -1,0 +1,188 @@
+//! Shared error types, security suites, wire constants, and limits for
+//! `secure-core-multiplatform`.
+
+/// Fixed 4-byte magic prefix for the SCMP secure envelope wire format.
+pub const ENVELOPE_MAGIC_0: U8 = 0x53 as U8 // 'S'
+pub const ENVELOPE_MAGIC_1: U8 = 0x43 as U8 // 'C'
+pub const ENVELOPE_MAGIC_2: U8 = 0x4D as U8 // 'M'
+pub const ENVELOPE_MAGIC_3: U8 = 0x50 as U8 // 'P'
+
+/// Current wire format version for the SCMP secure envelope.
+pub const ENVELOPE_VERSION: U8 = 1 as U8
+
+/// Fixed wire header overhead: magic(4) + ver(1) + suite(1) + flags(1) + nonceLen(1) + aadLen(2) + ctLen(4).
+pub const ENVELOPE_FIXED_HEADER_LEN: I64 = 14
+
+/// Canonical SM4-GCM key, nonce, and authentication tag sizes in bytes.
+pub const SM4_KEY_LEN: I64 = 16
+pub const SM4_GCM_NONCE_LEN: I64 = 12
+pub const SM4_GCM_TAG_LEN: I64 = 16
+
+/// Categories of structured errors returned by the unified security core.
+pub enum CoreErrorKind {
+	Crypto
+	InvalidInput
+	AuthFailed
+	Protocol
+	LimitExceeded
+	Ledger
+	Vault
+	Bridge
+}
+
+/// Structured error returned by all fallible operations in `secure-core-multiplatform`.
+pub struct CoreError {
+	pub kind: CoreErrorKind
+	pub message: String
+}
+
+def CoreError {
+	/// Constructs a new `CoreError`.
+	pub fun New(kind: CoreErrorKind, message: String) -> CoreError {
+		CoreError{ kind: kind; message: message }
+	}
+
+	/// Returns the error category.
+	pub fun Kind(self) -> CoreErrorKind {
+		self.kind
+	}
+
+	/// Formats the error with the stable `"scmp: <kind>: <message>"` prefix.
+	pub fun ToString(self) -> String {
+		let tag = match self.kind {
+			.Crypto => "crypto"
+			.InvalidInput => "invalid_input"
+			.AuthFailed => "auth_failed"
+			.Protocol => "protocol"
+			.LimitExceeded => "limit_exceeded"
+			.Ledger => "ledger"
+			.Vault => "vault"
+			.Bridge => "bridge"
+		}
+		"scmp: " + tag + ": " + self.message
+	}
+}
+
+/// Safety budgets enforced before allocating envelope, vault, or frame buffers.
+pub struct CoreLimits {
+	pub maxAadBytes: I64 = 4096
+	pub maxPayloadBytes: I64 = 1_048_576
+	pub maxFrameBytes: I64 = 1_056_768
+	pub maxKeyBytes: I64 = 256
+	pub maxValueBytes: I64 = 1_048_576
+}
+
+def CoreLimits {
+	/// Returns default safety budgets.
+	pub fun Default() -> CoreLimits {
+		CoreLimits{}
+	}
+
+	/// Validates that all configured limits are positive and consistent.
+	pub fun Validate(self) -> Unit ! CoreError {
+		if self.maxAadBytes < 0 {
+			return .Err(CoreError.New(.InvalidInput, "maxAadBytes must be >= 0"))
+		}
+		if self.maxPayloadBytes <= 0 {
+			return .Err(CoreError.New(.InvalidInput, "maxPayloadBytes must be > 0"))
+		}
+		if self.maxFrameBytes < ENVELOPE_FIXED_HEADER_LEN + SM4_GCM_NONCE_LEN + SM4_GCM_TAG_LEN {
+			return .Err(CoreError.New(.InvalidInput, "maxFrameBytes is too small for envelope header and tag"))
+		}
+		if self.maxKeyBytes <= 0 {
+			return .Err(CoreError.New(.InvalidInput, "maxKeyBytes must be > 0"))
+		}
+		if self.maxValueBytes < 0 {
+			return .Err(CoreError.New(.InvalidInput, "maxValueBytes must be >= 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Cryptographic suite identifier embedded in a `SecureEnvelope`.
+pub enum SecuritySuite {
+	Sm4GcmSm3
+	HybridMlKem768Sm4Gcm
+}
+
+def SecuritySuite {
+	/// Encodes the suite identifier into its single-byte wire code.
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.Sm4GcmSm3 => 1 as U8
+			.HybridMlKem768Sm4Gcm => 2 as U8
+		}
+	}
+
+	/// Decodes a wire byte into a `SecuritySuite`, rejecting unknown values.
+	pub fun FromByte(b: U8) -> SecuritySuite ! CoreError {
+		match b as I64 {
+			1 => .Ok(.Sm4GcmSm3)
+			2 => .Ok(.HybridMlKem768Sm4Gcm)
+			_ => .Err(CoreError.New(.Protocol, "unknown security suite id: " + (b as I64).ToString()))
+		}
+	}
+
+	/// Returns the human-readable suite name.
+	pub fun Name(self) -> String {
+		match self {
+			.Sm4GcmSm3 => "SM4-GCM-SM3"
+			.HybridMlKem768Sm4Gcm => "HYBRID-MLKEM768-SM4-GCM-SM3"
+		}
+	}
+}
+
+/// Result of sealing plaintext with an ephemeral or caller-supplied nonce.
+pub struct SealedPayload {
+	pub nonce: List[U8]
+	pub ciphertextWithTag: List[U8]
+}
+
+/// Authenticated binary envelope carried over WebSocket binary frames or local storage.
+pub struct SecureEnvelope {
+	pub version: U8
+	pub suite: SecuritySuite
+	pub flags: U8
+	pub nonce: List[U8]
+	pub aad: List[U8]
+	pub ciphertextWithTag: List[U8]
+}
+
+/// Immutable ledger journal record formatted with exact decimal strings.
+pub struct LedgerEntry {
+	pub id: String
+	pub fromAccount: String
+	pub toAccount: String
+	pub amount: String
+	pub fee: String
+}
+
+/// Summary snapshot of ledger conservation and activity.
+pub struct LedgerSummary {
+	pub totalEntries: I64
+	pub totalVolume: String
+	pub totalFees: String
+	pub totalBalances: String
+	pub genesisTotal: String
+	pub conserved: Bool
+}
+
+/// Metadata describing one of the four target platforms sharing this pure-Lin core.
+pub struct TargetSpec {
+	pub target: String
+	pub format: String
+	pub artifactExt: String
+	pub bridgeProfile: String
+	pub description: String
+}
+
+/// Validation report produced by running `bridge_core` over the canonical ABI schema.
+pub struct BridgeAuditReport {
+	pub androidValid: Bool
+	pub iosValid: Bool
+	pub androidErrors: List[String]
+	pub iosErrors: List[String]
+	pub structCount: I64
+	pub enumCount: I64
+	pub funcCount: I64
+}

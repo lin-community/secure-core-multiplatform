@@ -1,0 +1,224 @@
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import gm
+import std.fs
+import std.os
+import std.testing
+
+fun TestVaultPath(tag: String) -> String {
+	os.TempDir() + "/scmp_vault_test_" + tag + ".kv"
+}
+
+fun TestRemoveVault(path: String) {
+	if fs.Exists(path) {
+		_ = fs.Remove(path)
+	}
+	if fs.Exists(path + ".compact.tmp") {
+		_ = fs.Remove(path + ".compact.tmp")
+	}
+	if fs.Exists(path + ".trunc.tmp") {
+		_ = fs.Remove(path + ".trunc.tmp")
+	}
+}
+
+fun TestVaultBytes(start: I64, count: I64) -> List[U8] {
+	var out: List[U8] = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		out.Push((start + i & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestEncryptedVaultCrudCompactAndAadBinding(t: ^testing.Test) {
+	let path = TestVaultPath("crud")
+	TestRemoveVault(path)
+	defer {
+		TestRemoveVault(path)
+	}
+
+	let masterKey = TestVaultBytes(0x10, 32)
+	let wrongKey = TestVaultBytes(0x99, 32)
+	let nonce = TestVaultBytes(0x30, 12)
+	let limits = CoreLimits.Default()
+
+	var vault = match EncryptedVault.Open(path, masterKey, "device-key-v1", limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	if let .Err(e) = vault.PutWithNonce("token:a", gm.StringToBytes("secret-token-alpha").AsSlice(), nonce) {
+		t.Fail(e.ToString())
+		vault.Close()
+		return
+	}
+	if let .Err(e) = vault.PutString("profile:b", "alice@example.invalid") {
+		t.Fail(e.ToString())
+		vault.Close()
+		return
+	}
+
+	match vault.Count() {
+		.Ok(n) => t.Equal(n, 2)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match vault.Has("token:a") {
+		.Ok(b) => t.Assert(b, "token:a must exist")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match vault.GetString("token:a") {
+		.Ok(.Some(s)) => t.Equal(s, "secret-token-alpha")
+		.Ok(.None) => t.Fail("expected token:a value")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Copy raw encrypted record from token:a into token:swapped -> AAD mismatch MUST reject!
+	if let .Err(e) = vault.CopyRawRecordForTest("token:a", "token:swapped") {
+		t.Fail(e.ToString())
+		vault.Close()
+		return
+	}
+	if let .Ok(_) = vault.Get("token:swapped") {
+		t.Fail("AAD key-binding failed: transplanted ciphertext must be rejected")
+	}
+
+	// Clean up swapped record, delete profile:b, overwrite token:a, compact, sync, reopen
+	if let .Err(e) = vault.Delete("token:swapped") {
+		t.Fail(e.ToString())
+	}
+	if let .Err(e) = vault.Delete("profile:b") {
+		t.Fail(e.ToString())
+	}
+	if let .Err(e) = vault.PutString("token:a", "rotated-token-v2") {
+		t.Fail(e.ToString())
+	}
+	if let .Err(e) = vault.Compact() {
+		t.Fail(e.ToString())
+	}
+	if let .Err(e) = vault.Sync() {
+		t.Fail(e.ToString())
+	}
+	vault.Close()
+
+	// Reopen with correct masterKey
+	var reopened = match EncryptedVault.Open(path, masterKey, "device-key-v1", limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		reopened.Close()
+	}
+
+	match reopened.Count() {
+		.Ok(n) => t.Equal(n, 1)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match reopened.GetString("token:a") {
+		.Ok(.Some(s)) => t.Equal(s, "rotated-token-v2")
+		.Ok(.None) => t.Fail("expected token:a after compact+reopen")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match reopened.Get("missing") {
+		.Ok(.None) => .()
+		.Ok(.Some(_)) => t.Fail("missing key must return None")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Opening with wrong masterKey must fail authentication on Get
+	var badVault = match EncryptedVault.Open(path, wrongKey, "device-key-v1", limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		badVault.Close()
+	}
+	if let .Ok(_) = badVault.Get("token:a") {
+		t.Fail("decrypting with wrong masterKey must fail")
+	}
+
+	// Bounds validation
+	if let .Ok(_) = reopened.PutString("", "empty-key") {
+		t.Fail("empty key must fail")
+	}
+	if let .Ok(_) = EncryptedVault.Open(path, TestVaultBytes(0, 8), "k", limits) {
+		t.Fail("short masterKey must fail")
+	}
+}
+
+@Test
+fun TestConcurrentEncryptedVault(t: ^testing.Test) {
+	let path = TestVaultPath("race")
+	TestRemoveVault(path)
+	defer {
+		TestRemoveVault(path)
+	}
+
+	let masterKey = TestVaultBytes(0x55, 32)
+	var vault = match EncryptedVault.Open(path, masterKey, "race-key-v1", CoreLimits.Default()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		vault.Close()
+	}
+
+	var tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let vCopy = vault
+		tasks.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 15 {
+				let k = "w" + wid.ToString() + ":k" + i.ToString()
+				let val = "val-" + wid.ToString() + "-" + i.ToString()
+				if let .Err(_) = vCopy.PutString(k, val) {
+					ok = false
+				}
+				match vCopy.GetString(k) {
+					.Ok(.Some(got)) => {
+						if got != val {
+							ok = false
+						}
+					}
+					_ => {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			if ok {
+				1
+			} else {
+				0
+			}
+		})
+		w += 1
+	}
+
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 4)
+
+	match vault.Count() {
+		.Ok(n) => t.Equal(n, 60)
+		.Err(e) => t.Fail(e.ToString())
+	}
+}

@@ -1,0 +1,513 @@
+import decimal
+import gm
+import pqc
+import std.testing
+
+fun TestSeqBytes(start: I64, count: I64) -> List[U8] {
+	var out: List[U8] = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		out.Push((start + i & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun TestMustHex(t: ^testing.Test, h: String) -> List[U8] {
+	match gm.HexToBytes(h) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("hex decode failed: " + e)
+			[]
+		}
+	}
+}
+
+fun TestCloneBytes(src: List[U8]) -> List[U8] {
+	var out: List[U8] = List[U8].WithCapacity(src.Len())
+	for b in src {
+		out.Push(b)
+	}
+	out
+}
+
+@Test
+fun TestKatSm3AndHmacHkdf(t: ^testing.Test) {
+	// GM/T 0004-2012 SM3("abc")
+	let abc = gm.StringToBytes("abc")
+	t.Equal(DigestSm3Hex(abc), "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0")
+
+	let macKey = gm.StringToBytes("scmp-hmac-key")
+	let tag = HmacSm3Tag(macKey, abc)
+	t.Equal(tag.Len(), 32)
+	t.Assert(VerifyHmacSm3Tag(macKey, abc, tag), "HMAC-SM3 tag must verify")
+
+	let badTag = TestCloneBytes(tag)
+	badTag.Set(0, badTag[0] ^ 1 as U8)
+	t.Assert(!VerifyHmacSm3Tag(macKey, abc, badTag), "tampered HMAC-SM3 tag must fail")
+
+	let derived1 = match DeriveKeySm3(macKey, gm.StringToBytes("salt-1"), gm.StringToBytes("info-1"), 16) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let derived2 = match DeriveKeySm3(macKey, gm.StringToBytes("salt-1"), gm.StringToBytes("info-1"), 16) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(gm.ConstantTimeEqual(derived1, derived2), "HKDF-SM3 must be deterministic")
+
+	if let .Ok(_) = DeriveKeySm3(macKey, [], [], 0) {
+		t.Fail("HKDF-SM3 length 0 must fail")
+	}
+}
+
+@Test
+fun TestKatSm4GcmRfc8998(t: ^testing.Test) {
+	// RFC 8998 Appendix A.1 SM4-GCM test vector
+	let key = TestMustHex(t, "0123456789abcdeffedcba9876543210")
+	let nonce = TestMustHex(t, "00001234567800000000abcd")
+	let aad = TestMustHex(t, "feedfacedeadbeeffeedfacedeadbeefabaddad2")
+	let pt = TestMustHex(t, "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbccccccccccccccccddddddddddddddddeeeeeeeeeeeeeeeeffffffffffffffffeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaa")
+	let expected = "17f399f08c67d5ee19d0dc9969c4bb7d5fd46fd3756489069157b282bb200735d82710ca5c22f0ccfa7cbf93d496ac15a56834cbcf98c397b4024a2691233b8d83de3541e4c2b58177e065a9bf7b62ec"
+
+	let sealed = match SealSm4Gcm(key, nonce, pt, aad) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(gm.BytesToHex(sealed), expected)
+
+	let opened = match OpenSm4Gcm(key, nonce, sealed, aad) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(gm.ConstantTimeEqual(opened, pt), "SM4-GCM open must match RFC 8998 plaintext")
+
+	// Tamper ciphertext / tag / AAD
+	let badCt = TestCloneBytes(sealed)
+	badCt.Set(0, badCt[0] ^ 0x80 as U8)
+	if let .Ok(_) = OpenSm4Gcm(key, nonce, badCt, aad) {
+		t.Fail("tampered ciphertext must fail")
+	}
+	let badAad = TestCloneBytes(aad)
+	badAad.Set(0, badAad[0] ^ 0x01 as U8)
+	if let .Ok(_) = OpenSm4Gcm(key, nonce, sealed, badAad) {
+		t.Fail("tampered AAD must fail")
+	}
+
+	// CSPRNG nonce helper round-trip
+	let rndSealed = match SealSm4GcmRandom(key, pt, aad) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rndSealed.nonce.Len(), SM4_GCM_NONCE_LEN)
+	let rndOpened = match OpenSm4Gcm(key, rndSealed.nonce, rndSealed.ciphertextWithTag, aad) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(gm.ConstantTimeEqual(rndOpened, pt), "random-nonce SM4-GCM round-trip failed")
+
+	// Invalid key / nonce length
+	if let .Ok(_) = SealSm4Gcm(TestSeqBytes(0, 15), nonce, pt, aad) {
+		t.Fail("15-byte SM4 key must fail")
+	}
+	if let .Ok(_) = SealSm4Gcm(key, TestSeqBytes(0, 11), pt, aad) {
+		t.Fail("11-byte SM4-GCM nonce must fail")
+	}
+}
+
+@Test
+fun TestKatSm2SignAndEncrypt(t: ^testing.Test) {
+	// GB/T 32918.5-2017 / GM/T 0003.5 official SM2 test vector
+	let dBytes = TestMustHex(t, "3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8")
+	let priv = match gm.Sm2PrivateKey.FromBytes(dBytes) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let pubKey = priv.PublicKey()
+	t.Equal(gm.BytesToHex(pubKey.ToBytes()), "0409f9df311e5421a150dd7d161e4bc5c672179fad1833fc076bb08ff356f35020ccea490ce26775a52dc6ea718cc1aa600aed05fbf35e084a6632f6072da9ad13")
+
+	let uid = gm.Sm2DefaultUserId()
+	let msg = gm.StringToBytes("message digest")
+	let kSign = TestMustHex(t, "59276e27d506861a16680f3ad9c02dccef3cc1fa3cdbe4ce6d54b80deac1bc21")
+
+	let derSig = match Sm2SignDerWithK(priv, uid, msg, kSign) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let parsedSig = match gm.Sm2Signature.FromDerBytes(derSig) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(gm.BytesToHex(parsedSig.ToRawBytes()), "f5a03b0648d2c4630eeac513e1bb81a15944da3827d5b74143ac7eaceee720b3b1b6aa29df212fd8763182bc0d421ca1bb9038fd1f7f42d4840b69c485bbc1aa")
+
+	let ok = match Sm2VerifyDer(pubKey, uid, msg, derSig) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ok, "official SM2 DER signature must verify")
+
+	let badOk = match Sm2VerifyDer(pubKey, uid, gm.StringToBytes("message digesT"), derSig) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!badOk, "tampered message must fail SM2 verify")
+
+	// SM2 C1C3C2 encrypt/decrypt round-trip
+	let plain = gm.StringToBytes("encryption standard")
+	let kEnc = TestMustHex(t, "59276e27d506861a16680f3ad9c02dccef3cc1fa3cdbe4ce6d54b80deac1bc21")
+	let ct = match Sm2EncryptC1C3C2WithK(pubKey, plain, kEnc) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dec = match Sm2DecryptC1C3C2(priv, ct) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(gm.ConstantTimeEqual(dec, plain), "SM2 C1C3C2 decrypt must match plaintext")
+
+	let badSm2Ct = TestCloneBytes(ct)
+	badSm2Ct.Set(badSm2Ct.Len() - 1, badSm2Ct[badSm2Ct.Len() - 1] ^ 1 as U8)
+	if let .Ok(_) = Sm2DecryptC1C3C2(priv, badSm2Ct) {
+		t.Fail("tampered SM2 ciphertext must fail C3 authentication")
+	}
+}
+
+@Test
+fun TestKatMlKem768AndHybridKey(t: ^testing.Test) {
+	// Cross-verified FIPS 203 ML-KEM-768 KAT vector
+	let d = TestSeqBytes(0x00, 32)
+	let z = TestSeqBytes(0x20, 32)
+	let m = TestSeqBytes(0x40, 32)
+	let kp = match MlKem768KeyGenInternal(d, z) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pqc.Sha3_256Hex(kp.ek), "a24e16d8f8f9383a95b77050f4d9fd2f5733eec1d63ef3c23ebf9918173669a7")
+	t.Equal(pqc.Sha3_256Hex(kp.dk), "1149f17c3c4ac6ab1e3e2d9d8bd0171355ac0fa31bb8855c48ceade874c0864b")
+
+	let enc = match MlKem768EncapsInternal(kp.ek, m) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pqc.Sha3_256Hex(enc.ciphertext), "b4cfbd24cef67afd3764276c6980e0f88f8e9ca57f59b7f12fe1a9c1e72f4710")
+	t.Equal(pqc.BytesToHex(enc.sharedSecret), "9cddd089ffe70e3996e76f7c8d06746df34d07e8657bc0fcf2bb0e1c3084aea1")
+
+	let ss = match MlKem768Decaps(kp.dk, enc.ciphertext) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pqc.BytesToHex(ss), "9cddd089ffe70e3996e76f7c8d06746df34d07e8657bc0fcf2bb0e1c3084aea1")
+
+	// Implicit rejection vector
+	let badCt = TestCloneBytes(enc.ciphertext)
+	badCt.Set(0, badCt[0] ^ 0x01 as U8)
+	let ssRej = match MlKem768Decaps(kp.dk, badCt) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pqc.BytesToHex(ssRej), "dcfc80c6db46ff7028e3a4398651c063ae7a42c107a6dc8cb07141861698ab92")
+
+	// Hybrid session key combines classical secret + ML-KEM-768 shared secret
+	let classical = TestSeqBytes(0xA0, 32)
+	let salt = gm.StringToBytes("scmp-kat-salt")
+	let info = gm.StringToBytes("scmp-session")
+	let hybridKey = match DeriveHybridSessionKey(classical, ss, salt, info) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(hybridKey.Len(), SM4_KEY_LEN)
+
+	let hybridKeyRej = match DeriveHybridSessionKey(classical, ssRej, salt, info) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!gm.ConstantTimeEqual(hybridKey, hybridKeyRej), "hybrid key must diverge on implicit rejection")
+}
+
+@Test
+fun TestKatMlDsa65(t: ^testing.Test) {
+	// Cross-verified FIPS 204 ML-DSA-65 KAT vector
+	let xi = TestSeqBytes(0x20, 32)
+	let kp = match MlDsa65KeyGenInternal(xi) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pqc.Sha3_256Hex(kp.pk), "23e65797d217854bf79137806b23c2f27e92ba81fa4f118a447e236bf05527f1")
+
+	let msg = gm.StringToBytes("hello FIPS 204 ML-DSA-65")
+	let ctx = gm.StringToBytes("lin-pqc-ctx")
+	let sig = match MlDsa65SignDeterministic(kp.sk, msg, ctx) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pqc.Sha3_256Hex(sig), "9fc07ff5eb86754bc514b24d9f202479bf7a8ddfccf7ed2d8bd8611cd4d3bbff")
+
+	let ok = match MlDsa65Verify(kp.pk, msg, sig, ctx) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ok, "ML-DSA-65 KAT signature must verify")
+
+	let badCtxOk = match MlDsa65Verify(kp.pk, msg, sig, gm.StringToBytes("other-ctx")) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!badCtxOk, "wrong domain context must fail ML-DSA-65 verify")
+}
+
+@Test
+fun TestDecimalLedgerConservation(t: ^testing.Test) {
+	// Verify classic binary float trap: 0.1 + 0.2 == 0.3 exactly
+	var ledger = match DecimalLedger.New("0.0025", 2) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	if let .Err(e) = ledger.Credit("alice", "0.1") {
+		t.Fail(e.ToString())
+		return
+	}
+	if let .Err(e) = ledger.Credit("alice", "0.2") {
+		t.Fail(e.ToString())
+		return
+	}
+	t.Equal(ledger.Balance("alice"), "0.3")
+
+	if let .Err(e) = ledger.Credit("alice", "1000.00") {
+		t.Fail(e.ToString())
+		return
+	}
+	// 10.00 * 0.0025 = 0.025 -> HalfEven rounds to 0.02
+	let e1 = match ledger.Transfer("tx-1", "alice", "bob", "10.00") {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(e1.fee, "0.02")
+
+	// 30.00 * 0.0025 = 0.075 -> HalfEven rounds to 0.08
+	let e2 = match ledger.Transfer("tx-2", "alice", "carol", "30.00") {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(e2.fee, "0.08")
+	t.Equal(ledger.Balance("bob"), "10")
+	t.Equal(ledger.Balance("carol"), "30")
+	t.Equal(ledger.Balance("alice"), "960.2")
+	t.Equal(ledger.EntryCount(), 2)
+
+	let summary = match ledger.Summary() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(summary.conserved, "exact ledger balance conservation must hold")
+	t.Equal(summary.totalFees, "0.1")
+	t.Equal(summary.totalBalances, "1000.3")
+	t.Equal(summary.genesisTotal, "1000.3")
+
+	// Adversarial ledger checks
+	if let .Ok(_) = ledger.Transfer("tx-bad-1", "alice", "alice", "1.00") {
+		t.Fail("self-transfer must fail")
+	}
+	if let .Ok(_) = ledger.Transfer("tx-bad-2", "bob", "alice", "999.00") {
+		t.Fail("insufficient balance transfer must fail")
+	}
+	if let .Ok(_) = ledger.Credit("bob", "-1.00") {
+		t.Fail("negative credit must fail")
+	}
+	if let .Ok(_) = ledger.Credit("bob", "NaN") {
+		t.Fail("NaN credit must fail")
+	}
+	let dZero = decimal.Decimal.Zero()
+	t.Assert(dZero.IsZero(), "decimal zero sanity")
+}
+
+@Test
+fun TestSecureEnvelopeAndWsFrame(t: ^testing.Test) {
+	let limits = CoreLimits.Default()
+	let key = TestMustHex(t, "0123456789abcdeffedcba9876543210")
+	let nonce = TestMustHex(t, "00001234567800000000abcd")
+	let aad = gm.StringToBytes("device=android-arm64;seq=42")
+	let plain = gm.StringToBytes("{\"op\":\"transfer\",\"amount\":\"10.00\"}")
+
+	let env = match SealEnvelope(.HybridMlKem768Sm4Gcm, key, nonce, aad, plain, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let wsBytes = match WrapEnvelopeAsWsFrame(env, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(wsBytes.Len() > ENVELOPE_FIXED_HEADER_LEN + SM4_GCM_NONCE_LEN + SM4_GCM_TAG_LEN, "ws frame must carry envelope")
+
+	let unwrapped = match UnwrapEnvelopeFromWsFrame(wsBytes, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(unwrapped.suite.Name(), "HYBRID-MLKEM768-SM4-GCM-SM3")
+
+	let recovered = match OpenEnvelope(unwrapped, key, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(gm.ConstantTimeEqual(recovered, plain), "envelope+WS round-trip failed")
+
+	// Adversarial wire checks
+	let raw = match EncodeEnvelope(env, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let badMagic = TestCloneBytes(raw)
+	badMagic.Set(0, 0x00 as U8)
+	if let .Ok(_) = DecodeEnvelope(badMagic.AsSlice(), limits) {
+		t.Fail("bad magic must fail")
+	}
+
+	let badVer = TestCloneBytes(raw)
+	badVer.Set(4, 99 as U8)
+	if let .Ok(_) = DecodeEnvelope(badVer.AsSlice(), limits) {
+		t.Fail("bad version must fail")
+	}
+
+	let badSuite = TestCloneBytes(raw)
+	badSuite.Set(5, 7 as U8)
+	if let .Ok(_) = DecodeEnvelope(badSuite.AsSlice(), limits) {
+		t.Fail("unknown suite id must fail")
+	}
+
+	let trailing = TestCloneBytes(raw)
+	trailing.Push(0xAA as U8)
+	if let .Ok(_) = DecodeEnvelope(trailing.AsSlice(), limits) {
+		t.Fail("trailing bytes must fail")
+	}
+
+	let truncated: List[U8] = CopySubRangeTest(raw, 0, raw.Len() - 1)
+	if let .Ok(_) = DecodeEnvelope(truncated.AsSlice(), limits) {
+		t.Fail("truncated envelope must fail")
+	}
+
+	// Oversized limit check before allocation
+	let tinyLimits = CoreLimits{
+		maxAadBytes: 4
+		maxPayloadBytes: 1024
+		maxFrameBytes: 2048
+		maxKeyBytes: 64
+		maxValueBytes: 1024
+	}
+	if let .Ok(_) = DecodeEnvelope(raw.AsSlice(), tinyLimits) {
+		t.Fail("AAD exceeding maxAadBytes must fail")
+	}
+
+	// Trailing bytes after WS frame must fail
+	let wsTrailing = TestCloneBytes(wsBytes)
+	wsTrailing.Push(0xFF as U8)
+	if let .Ok(_) = UnwrapEnvelopeFromWsFrame(wsTrailing, limits) {
+		t.Fail("trailing bytes after WS frame must fail")
+	}
+}
+
+fun CopySubRangeTest(src: List[U8], start: I64, end: I64) -> List[U8] {
+	var out: List[U8] = List[U8].WithCapacity(end - start)
+	var i = start
+	for i < end {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}

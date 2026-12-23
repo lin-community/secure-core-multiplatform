@@ -1,0 +1,16 @@
+[package]
+name = "secure-core-multiplatform"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure-Lin unified security core showcase (SM2/SM3/SM4, ML-KEM/ML-DSA, encrypted KV, exact decimal ledger, secure WS envelope) validated with bridge-core for Android/iOS/OHOS/WASM."
+description_zh = "纯 Lin 一码四端安全业务核心样板（SM2/SM3/SM4、ML-KEM/ML-DSA、加密本地 KV、精确金额账本、安全 WS 信封），经 bridge-core 校验并面向 Android/iOS/鸿蒙/WASM 四端。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/gm" = ">=0.1.7"
+"lin-community/pqc" = ">=0.1.2"
+"lin-community/kv" = ">=0.1.0"
+"lin-community/decimal" = ">=0.1.0"
+"lin-community/ws" = ">=0.3.1"
+bridge_core = { pkg = "lin-community/bridge-core", version = ">=0.1.0" }

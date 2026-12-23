@@ -3,7 +3,7 @@
 //! - `pqc`: ML-KEM-768 (FIPS 203), ML-DSA-65 (FIPS 204), hybrid key derivation
 //! - `ws`: RFC 6455 binary frame framing for secure envelopes
 //!
-//! Zero FFI, zero `unsafe`, zero `pub fun Main()` in library `src/`.
+//! Zero FFI, zero raw-pointer memory access, zero `pub fun Main()` in library `src/`.
 
 import gm
 import pqc

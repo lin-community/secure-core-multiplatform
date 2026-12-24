@@ -82,7 +82,7 @@ pub fun DeriveKeySm3(ikm: List[U8], salt: List[U8], info: List[U8], length: I64)
 	}
 	match gm.HkdfSm3(ikm, salt, info, length) {
 		.Ok(k) => .Ok(k)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -96,7 +96,7 @@ pub fun SealSm4Gcm(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: Lis
 	}
 	match gm.Sm4GcmSeal(key, nonce, plaintext, aad) {
 		.Ok(ct) => .Ok(ct)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -123,7 +123,7 @@ pub fun OpenSm4Gcm(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], 
 	}
 	match gm.Sm4GcmOpen(key, nonce, ciphertextWithTag, aad) {
 		.Ok(pt) => .Ok(pt)
-		.Err(e) => .Err(CoreError.New(.AuthFailed, e))
+		.Err(e) => .Err(CoreError.New(.AuthFailed, e.ToString()))
 	}
 }
 
@@ -131,7 +131,7 @@ pub fun OpenSm4Gcm(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], 
 pub fun Sm2GenerateKeyPair() -> gm.Sm2PrivateKey ! CoreError {
 	match gm.Sm2PrivateKey.GenerateKey() {
 		.Ok(kp) => .Ok(kp)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -139,7 +139,7 @@ pub fun Sm2GenerateKeyPair() -> gm.Sm2PrivateKey ! CoreError {
 pub fun Sm2SignDer(privKey: gm.Sm2PrivateKey, userId: List[U8], msg: List[U8]) -> List[U8] ! CoreError {
 	match privKey.Sign(userId, msg) {
 		.Ok(sig) => .Ok(sig.ToDerBytes())
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -147,7 +147,7 @@ pub fun Sm2SignDer(privKey: gm.Sm2PrivateKey, userId: List[U8], msg: List[U8]) -
 pub fun Sm2SignDerWithK(privKey: gm.Sm2PrivateKey, userId: List[U8], msg: List[U8], kBytes: List[U8]) -> List[U8] ! CoreError {
 	match privKey.SignWithK(userId, msg, kBytes) {
 		.Ok(sig) => .Ok(sig.ToDerBytes())
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -155,7 +155,7 @@ pub fun Sm2SignDerWithK(privKey: gm.Sm2PrivateKey, userId: List[U8], msg: List[U
 pub fun Sm2VerifyDer(pubKey: gm.Sm2PublicKey, userId: List[U8], msg: List[U8], derSig: List[U8]) -> Bool ! CoreError {
 	let sig = match gm.Sm2Signature.FromDerBytes(derSig) {
 		.Ok(s) => s
-		.Err(e) => return .Err(CoreError.New(.Crypto, "invalid SM2 DER signature: " + e))
+		.Err(e) => return .Err(CoreError.New(.Crypto, "invalid SM2 DER signature: " + e.ToString()))
 	}
 	.Ok(pubKey.Verify(userId, msg, sig))
 }
@@ -164,7 +164,7 @@ pub fun Sm2VerifyDer(pubKey: gm.Sm2PublicKey, userId: List[U8], msg: List[U8], d
 pub fun Sm2EncryptC1C3C2(pubKey: gm.Sm2PublicKey, plaintext: List[U8]) -> List[U8] ! CoreError {
 	match pubKey.Encrypt(plaintext, .C1C3C2) {
 		.Ok(ct) => .Ok(ct)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -172,7 +172,7 @@ pub fun Sm2EncryptC1C3C2(pubKey: gm.Sm2PublicKey, plaintext: List[U8]) -> List[U
 pub fun Sm2EncryptC1C3C2WithK(pubKey: gm.Sm2PublicKey, plaintext: List[U8], kBytes: List[U8]) -> List[U8] ! CoreError {
 	match pubKey.EncryptWithK(plaintext, kBytes, .C1C3C2) {
 		.Ok(ct) => .Ok(ct)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -180,7 +180,7 @@ pub fun Sm2EncryptC1C3C2WithK(pubKey: gm.Sm2PublicKey, plaintext: List[U8], kByt
 pub fun Sm2DecryptC1C3C2(privKey: gm.Sm2PrivateKey, ciphertext: List[U8]) -> List[U8] ! CoreError {
 	match privKey.Decrypt(ciphertext, .C1C3C2) {
 		.Ok(pt) => .Ok(pt)
-		.Err(e) => .Err(CoreError.New(.AuthFailed, e))
+		.Err(e) => .Err(CoreError.New(.AuthFailed, e.ToString()))
 	}
 }
 
@@ -188,7 +188,7 @@ pub fun Sm2DecryptC1C3C2(privKey: gm.Sm2PrivateKey, ciphertext: List[U8]) -> Lis
 pub fun MlKem768KeyGen() -> pqc.MlKemKeyPair ! CoreError {
 	match pqc.MlKemKeyGen(pqc.MlKemParams.MlKem768()) {
 		.Ok(kp) => .Ok(kp)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -196,7 +196,7 @@ pub fun MlKem768KeyGen() -> pqc.MlKemKeyPair ! CoreError {
 pub fun MlKem768KeyGenInternal(d: List[U8], z: List[U8]) -> pqc.MlKemKeyPair ! CoreError {
 	match pqc.MlKemKeyGenInternal(pqc.MlKemParams.MlKem768(), d, z) {
 		.Ok(kp) => .Ok(kp)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -204,7 +204,7 @@ pub fun MlKem768KeyGenInternal(d: List[U8], z: List[U8]) -> pqc.MlKemKeyPair ! C
 pub fun MlKem768Encaps(ek: List[U8]) -> pqc.MlKemEncapsResult ! CoreError {
 	match pqc.MlKemEncaps(pqc.MlKemParams.MlKem768(), ek) {
 		.Ok(r) => .Ok(r)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -212,7 +212,7 @@ pub fun MlKem768Encaps(ek: List[U8]) -> pqc.MlKemEncapsResult ! CoreError {
 pub fun MlKem768EncapsInternal(ek: List[U8], m: List[U8]) -> pqc.MlKemEncapsResult ! CoreError {
 	match pqc.MlKemEncapsInternal(pqc.MlKemParams.MlKem768(), ek, m) {
 		.Ok(r) => .Ok(r)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -220,7 +220,7 @@ pub fun MlKem768EncapsInternal(ek: List[U8], m: List[U8]) -> pqc.MlKemEncapsResu
 pub fun MlKem768Decaps(dk: List[U8], ct: List[U8]) -> List[U8] ! CoreError {
 	match pqc.MlKemDecaps(pqc.MlKemParams.MlKem768(), dk, ct) {
 		.Ok(ss) => .Ok(ss)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -228,7 +228,7 @@ pub fun MlKem768Decaps(dk: List[U8], ct: List[U8]) -> List[U8] ! CoreError {
 pub fun MlDsa65KeyGen() -> pqc.MlDsaKeyPair ! CoreError {
 	match pqc.MlDsaKeyGen(pqc.MlDsaParams.MlDsa65()) {
 		.Ok(kp) => .Ok(kp)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -236,7 +236,7 @@ pub fun MlDsa65KeyGen() -> pqc.MlDsaKeyPair ! CoreError {
 pub fun MlDsa65KeyGenInternal(xi: List[U8]) -> pqc.MlDsaKeyPair ! CoreError {
 	match pqc.MlDsaKeyGenInternal(pqc.MlDsaParams.MlDsa65(), xi) {
 		.Ok(kp) => .Ok(kp)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -244,7 +244,7 @@ pub fun MlDsa65KeyGenInternal(xi: List[U8]) -> pqc.MlDsaKeyPair ! CoreError {
 pub fun MlDsa65Sign(sk: List[U8], msg: List[U8], ctx: List[U8]) -> List[U8] ! CoreError {
 	match pqc.MlDsaSign(pqc.MlDsaParams.MlDsa65(), sk, msg, ctx) {
 		.Ok(sig) => .Ok(sig)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -252,7 +252,7 @@ pub fun MlDsa65Sign(sk: List[U8], msg: List[U8], ctx: List[U8]) -> List[U8] ! Co
 pub fun MlDsa65SignDeterministic(sk: List[U8], msg: List[U8], ctx: List[U8]) -> List[U8] ! CoreError {
 	match pqc.MlDsaSignDeterministic(pqc.MlDsaParams.MlDsa65(), sk, msg, ctx) {
 		.Ok(sig) => .Ok(sig)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -260,7 +260,7 @@ pub fun MlDsa65SignDeterministic(sk: List[U8], msg: List[U8], ctx: List[U8]) -> 
 pub fun MlDsa65Verify(pk: List[U8], msg: List[U8], sig: List[U8], ctx: List[U8]) -> Bool ! CoreError {
 	match pqc.MlDsaVerify(pqc.MlDsaParams.MlDsa65(), pk, msg, sig, ctx) {
 		.Ok(ok) => .Ok(ok)
-		.Err(e) => .Err(CoreError.New(.Crypto, e))
+		.Err(e) => .Err(CoreError.New(.Crypto, e.ToString()))
 	}
 }
 
@@ -426,7 +426,7 @@ pub fun WrapEnvelopeAsWsFrame(env: SecureEnvelope, limits: CoreLimits) -> List[U
 	var frameBytes: List[U8] = List[U8].WithCapacity(payload.Len() + 10)
 	match ws.EncodeServerFrameInto(frameBytes, .Binary, payload.AsSlice()) {
 		.Ok(_) => .Ok(frameBytes)
-		.Err(e) => .Err(CoreError.New(.Protocol, "ws frame encode failed: " + e))
+		.Err(e) => .Err(CoreError.New(.Protocol, "ws frame encode failed: " + e.ToString()))
 	}
 }
 
@@ -438,7 +438,7 @@ pub fun UnwrapEnvelopeFromWsFrame(wsBytes: List[U8], limits: CoreLimits) -> Secu
 			.Some(pair) => pair
 			.None => return .Err(CoreError.New(.Protocol, "incomplete WebSocket frame"))
 		}
-		.Err(e) => return .Err(CoreError.New(.Protocol, "ws frame decode failed: " + e))
+		.Err(e) => return .Err(CoreError.New(.Protocol, "ws frame decode failed: " + e.ToString()))
 	}
 	let frame = decoded.0
 	let consumed = decoded.1

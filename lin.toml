@@ -8,9 +8,9 @@ description_zh = "纯 Lin 一码四端安全业务核心样板（SM2/SM3/SM4、M
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/gm" = ">=0.2.2"
-"lin-community/pqc" = ">=0.1.5"
+"lin-community/gm" = ">=0.3.0"
+"lin-community/pqc" = ">=0.2.0"
 "lin-community/kv" = ">=0.2.2"
 "lin-community/decimal" = ">=0.2.0"
-"lin-community/ws" = ">=0.4.3"
+"lin-community/ws" = ">=0.5.0"
 bridge_core = { pkg = "lin-community/bridge-core", version = ">=0.1.2" }

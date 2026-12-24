@@ -17,7 +17,7 @@ fun TestMustHex(t: ^testing.Test, h: String) -> List[U8] {
 	match gm.HexToBytes(h) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail("hex decode failed: " + e)
+			t.Fail("hex decode failed: " + e.ToString())
 			[]
 		}
 	}
@@ -140,7 +140,7 @@ fun TestKatSm2SignAndEncrypt(t: ^testing.Test) {
 	let priv = match gm.Sm2PrivateKey.FromBytes(dBytes) {
 		.Ok(k) => k
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -161,7 +161,7 @@ fun TestKatSm2SignAndEncrypt(t: ^testing.Test) {
 	let parsedSig = match gm.Sm2Signature.FromDerBytes(derSig) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}

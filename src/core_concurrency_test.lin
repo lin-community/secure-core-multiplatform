@@ -7,7 +7,7 @@ fun ConcMustHex(t: ^testing.Test, h: String) -> List[U8] {
 	match gm.HexToBytes(h) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail("hex decode failed: " + e)
+			t.Fail("hex decode failed: " + e.ToString())
 			[]
 		}
 	}
